@@ -1,8 +1,12 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { createRequire } from 'node:module';
 import yaml from 'js-yaml';
 import { simpleGit } from 'simple-git';
+
+const require = createRequire(import.meta.url);
+const Database = require('better-sqlite3');
 
 const WS_MARKER = '.workspace.yaml';
 const TABS_FILE = 'tabs.json';
@@ -108,7 +112,7 @@ export async function getWorkspaceStatus(wsPath) {
   };
 
   // Beads summary
-  status.has_beads = fs.existsSync(path.join(wsPath, '.beads'));
+  status.beads = getBeadsSummary(wsPath);
 
   // Staleness
   const lastOpened = meta.last_opened || meta.created;
@@ -176,4 +180,194 @@ function readTabsHistory(wsPath) {
     .filter(Boolean)
     .map((line) => { try { return JSON.parse(line); } catch { return null; } })
     .filter(Boolean);
+}
+
+// ─── Beads (task tracker) integration ─────────────────────────────────
+
+const PRIORITY_LABELS = ['critical', 'high', 'normal', 'low', 'trivial'];
+
+function openBeadsDb(wsPath) {
+  const dbPath = path.join(wsPath, '.beads', 'beads.db');
+  if (!fs.existsSync(dbPath)) return null;
+  try {
+    return new Database(dbPath, { readonly: true, fileMustExist: true });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Get a beads summary for a workspace (counts by status and priority).
+ * Returns null if no beads database exists.
+ */
+export function getBeadsSummary(wsPath) {
+  const db = openBeadsDb(wsPath);
+  if (!db) return null;
+  try {
+    const byStatus = db.prepare(`
+      SELECT status, COUNT(*) AS count
+      FROM issues
+      WHERE deleted_at IS NULL
+      GROUP BY status
+    `).all();
+
+    const byPriority = db.prepare(`
+      SELECT priority, COUNT(*) AS count
+      FROM issues
+      WHERE deleted_at IS NULL
+        AND status IN ('open', 'in_progress', 'blocked')
+      GROUP BY priority
+    `).all();
+
+    const { total } = db.prepare(`
+      SELECT COUNT(*) AS total FROM issues WHERE deleted_at IS NULL
+    `).get();
+
+    return {
+      total_issues: total,
+      by_status: Object.fromEntries(byStatus.map((r) => [r.status, r.count])),
+      open_by_priority: Object.fromEntries(
+        byPriority.map((r) => [PRIORITY_LABELS[r.priority] ?? r.priority, r.count])
+      ),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * List individual beads tasks for a workspace, with optional filters.
+ * Returns null if no beads database exists.
+ */
+export function listBeadsTasks(wsPath, { status, priority, type, label, limit = 50 } = {}) {
+  const db = openBeadsDb(wsPath);
+  if (!db) return null;
+
+  try {
+    const conditions = ['i.deleted_at IS NULL'];
+    const params = {};
+
+    if (status) { conditions.push('i.status = @status'); params.status = status; }
+    if (priority !== undefined && priority !== null) {
+      conditions.push('i.priority = @priority'); params.priority = priority;
+    }
+    if (type) { conditions.push('i.issue_type = @type'); params.type = type; }
+
+    const WHERE = conditions.join(' AND ');
+    params.limit = limit;
+
+    let sql;
+    if (label) {
+      params.label = label;
+      sql = `
+        SELECT DISTINCT i.id, i.title, i.description, i.status, i.priority,
+               i.issue_type, i.assignee, i.created_at, i.updated_at
+        FROM issues i
+        JOIN labels l ON l.issue_id = i.id
+        WHERE ${WHERE} AND l.label = @label
+        ORDER BY i.priority ASC, i.created_at ASC
+        LIMIT @limit
+      `;
+    } else {
+      sql = `
+        SELECT i.id, i.title, i.description, i.status, i.priority,
+               i.issue_type, i.assignee, i.created_at, i.updated_at
+        FROM issues i
+        WHERE ${WHERE}
+        ORDER BY i.priority ASC, i.created_at ASC
+        LIMIT @limit
+      `;
+    }
+
+    const rows = db.prepare(sql).all(params);
+
+    // Batch-fetch labels for returned issues
+    let labelMap = {};
+    if (rows.length > 0) {
+      const placeholders = rows.map(() => '?').join(',');
+      const ids = rows.map((r) => r.id);
+      const labelRows = db.prepare(
+        `SELECT issue_id, label FROM labels WHERE issue_id IN (${placeholders})`
+      ).all(...ids);
+      for (const lr of labelRows) {
+        (labelMap[lr.issue_id] ||= []).push(lr.label);
+      }
+    }
+
+    return rows.map((r) => ({
+      id: r.id,
+      title: r.title,
+      description: r.description || null,
+      status: r.status,
+      priority: r.priority,
+      priority_label: PRIORITY_LABELS[r.priority] ?? String(r.priority),
+      type: r.issue_type,
+      assignee: r.assignee || null,
+      labels: labelMap[r.id] || [],
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    }));
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Aggregate beads task counts across multiple workspaces.
+ */
+export function getBeadsAcrossWorkspaces(workspaces) {
+  const results = [];
+  const aggregate = {
+    by_status: {},
+    open_by_priority: {},
+    total_open: 0,
+    workspaces_with_beads: 0,
+  };
+
+  for (const ws of workspaces) {
+    const db = openBeadsDb(ws.path);
+    if (!db) continue;
+
+    try {
+      const byStatus = db.prepare(`
+        SELECT status, COUNT(*) AS count
+        FROM issues WHERE deleted_at IS NULL GROUP BY status
+      `).all();
+
+      const byPriority = db.prepare(`
+        SELECT priority, COUNT(*) AS count
+        FROM issues
+        WHERE deleted_at IS NULL AND status IN ('open', 'in_progress', 'blocked')
+        GROUP BY priority
+      `).all();
+
+      const wsStatusMap = Object.fromEntries(byStatus.map((r) => [r.status, r.count]));
+      const wsPriorityMap = Object.fromEntries(
+        byPriority.map((r) => [PRIORITY_LABELS[r.priority] ?? r.priority, r.count])
+      );
+      const openCount =
+        (wsStatusMap.open || 0) + (wsStatusMap.in_progress || 0) + (wsStatusMap.blocked || 0);
+
+      results.push({
+        workspace: ws.name,
+        by_status: wsStatusMap,
+        open_by_priority: wsPriorityMap,
+        open_total: openCount,
+      });
+
+      aggregate.workspaces_with_beads++;
+      aggregate.total_open += openCount;
+      for (const [k, v] of Object.entries(wsStatusMap)) {
+        aggregate.by_status[k] = (aggregate.by_status[k] || 0) + v;
+      }
+      for (const [k, v] of Object.entries(wsPriorityMap)) {
+        aggregate.open_by_priority[k] = (aggregate.open_by_priority[k] || 0) + v;
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  results.sort((a, b) => b.open_total - a.open_total);
+  return { aggregate, workspaces: results };
 }

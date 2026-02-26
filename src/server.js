@@ -8,6 +8,8 @@ import {
   findAllWorkspaces,
   getWorkspaceStatus,
   buildTree,
+  listBeadsTasks,
+  getBeadsAcrossWorkspaces,
 } from './workspaces.js';
 
 const server = new McpServer({
@@ -320,6 +322,164 @@ server.tool(
         {
           type: 'text',
           text: JSON.stringify(summary, null, 2),
+        },
+      ],
+    };
+  }
+);
+
+// ─── Tool: list_beads ──────────────────────────────────────────────────
+
+server.tool(
+  'list_beads',
+  'List tasks from a workspace\'s beads issue tracker. Supports filtering by status, priority, type, and label. Returns tasks sorted by priority then creation date.',
+  {
+    workspace: z
+      .string()
+      .describe('Workspace name (e.g. "ws/mcp" or "betterlife")'),
+    status: z
+      .enum(['open', 'in_progress', 'blocked', 'closed'])
+      .optional()
+      .describe('Filter by issue status'),
+    priority: z
+      .number()
+      .int()
+      .min(0)
+      .max(4)
+      .optional()
+      .describe('Filter by priority: 0=critical, 1=high, 2=normal, 3=low, 4=trivial'),
+    type: z
+      .enum(['bug', 'feature', 'task', 'epic', 'chore'])
+      .optional()
+      .describe('Filter by issue type'),
+    label: z
+      .string()
+      .optional()
+      .describe('Filter by label (exact match)'),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(200)
+      .default(50)
+      .describe('Maximum number of issues to return (default: 50)'),
+  },
+  async ({ workspace, status, priority, type, label, limit }) => {
+    const config = loadWsConfig();
+    const allWs = findAllWorkspaces(config.root);
+    const ws = allWs.find(
+      (w) => w.name === workspace || w.name.endsWith('/' + workspace)
+    );
+
+    if (!ws) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Workspace "${workspace}" not found. Use list_workspaces to see available workspaces.`,
+          },
+        ],
+      };
+    }
+
+    const tasks = listBeadsTasks(ws.path, { status, priority, type, label, limit });
+
+    if (tasks === null) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Workspace "${workspace}" does not have a beads task tracker.`,
+          },
+        ],
+      };
+    }
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text:
+            tasks.length > 0
+              ? JSON.stringify(
+                  { workspace: ws.name, count: tasks.length, issues: tasks },
+                  null,
+                  2
+                )
+              : `No issues found matching filters in workspace "${workspace}".`,
+        },
+      ],
+    };
+  }
+);
+
+// ─── Tool: get_beads_across_workspaces ─────────────────────────────────
+
+server.tool(
+  'get_beads_across_workspaces',
+  'Aggregate beads task counts across multiple workspaces. Shows per-workspace breakdown and totals. Scope to a parent prefix (e.g. "ws" for ws/* workspaces) or omit for all.',
+  {
+    parent: z
+      .string()
+      .optional()
+      .describe(
+        'Only include workspaces under this parent prefix (e.g. "ws"). Omit for all workspaces.'
+      ),
+    status: z
+      .enum(['open', 'in_progress', 'blocked', 'closed'])
+      .optional()
+      .describe(
+        'Only show workspaces that have at least one issue with this status'
+      ),
+  },
+  async ({ parent, status }) => {
+    const config = loadWsConfig();
+    let allWs = findAllWorkspaces(config.root);
+
+    if (parent) {
+      const prefix = parent.endsWith('/') ? parent : parent + '/';
+      allWs = allWs.filter(
+        (w) => w.name === parent || w.name.startsWith(prefix)
+      );
+
+      if (allWs.length === 0) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `No workspaces found under parent "${parent}".`,
+            },
+          ],
+        };
+      }
+    }
+
+    const result = getBeadsAcrossWorkspaces(allWs);
+
+    if (result.aggregate.workspaces_with_beads === 0) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: parent
+              ? `No workspaces under "${parent}" have a beads task tracker.`
+              : 'No workspaces have a beads task tracker.',
+          },
+        ],
+      };
+    }
+
+    if (status) {
+      result.workspaces = result.workspaces.filter(
+        (w) => (w.by_status[status] || 0) > 0
+      );
+    }
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(result, null, 2),
         },
       ],
     };
