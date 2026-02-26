@@ -1,97 +1,219 @@
 # ws-mcp
 
-MCP server that exposes your [ws-cli](https://github.com/camggould/ws-cli) workspace tree to LLMs.
+An [MCP](https://modelcontextprotocol.io/) server that gives LLMs full visibility into your [ws-cli](https://github.com/camggould/ws-cli) workspace tree.
 
-Ask an AI: *"What projects have I abandoned? Summarize where I left off on each one."* — and it can traverse your full workspace tree, check git status, read your notes, and give you an answer.
+Ask your AI assistant things like:
 
-## Setup
+- *"What projects have I abandoned? Summarize where I left off on each one."*
+- *"Which workspaces have uncommitted git changes?"*
+- *"Find everything I was working on related to authentication."*
+
+The server traverses your workspace tree, reads metadata, checks git status, parses saved browser tabs, and exposes it all through MCP tools — no database, no state of its own.
+
+## Prerequisites
+
+- **Node.js** >= 18
+- **[ws-cli](https://github.com/camggould/ws-cli)** installed and configured (provides the workspace tree that this server reads)
+
+## Installation
 
 ```bash
+git clone https://github.com/camggould/ws-mcp.git
 cd ws-mcp
 npm install
 ```
 
-### Register with Claude Code
+## Registering with an MCP Client
 
-Add to your Claude Code MCP config (`~/.claude/claude_desktop_config.json` or via `claude mcp add`):
+### Claude Code (per-project)
+
+Add a `.mcp.json` file to any project directory:
 
 ```json
 {
   "mcpServers": {
     "ws-mcp": {
       "command": "node",
-      "args": ["/path/to/ws-mcp/src/server.js"]
+      "args": ["/absolute/path/to/ws-mcp/src/server.js"]
     }
   }
 }
 ```
 
+### Claude Code (global)
+
+```bash
+claude mcp add --global ws-mcp node /absolute/path/to/ws-mcp/src/server.js
+```
+
+### Claude Desktop
+
+Add to `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `%APPDATA%\Claude\claude_desktop_config.json` (Windows):
+
+```json
+{
+  "mcpServers": {
+    "ws-mcp": {
+      "command": "node",
+      "args": ["/absolute/path/to/ws-mcp/src/server.js"]
+    }
+  }
+}
+```
+
+### Any MCP-compatible client
+
+ws-mcp uses **stdio transport** — pipe stdin/stdout to `node src/server.js`.
+
 ## Tools
 
-### list_workspaces
+### `list_workspaces`
 
 List all workspaces with metadata. Filter by status, staleness, or tags.
 
+| Parameter | Type | Description |
+|---|---|---|
+| `status` | `string` | Filter by status: `active`, `paused`, `archived`, `abandoned` |
+| `stale_days` | `number` | Only show workspaces not opened in this many days |
+| `tags` | `string` | Comma-separated tags to filter by (matches any) |
+
 ```
-list_workspaces({ status: "paused", tags: "coding" })
+list_workspaces({})
+list_workspaces({ status: "active" })
+list_workspaces({ stale_days: 30, tags: "coding,research" })
 ```
 
-### get_workspace
+**Returns:** Array of `{ name, status, last_opened, created, tags, path }`.
 
-Deep-dive into a single workspace. Returns:
-- Workspace metadata (status, tags, created/last opened dates)
-- Git status (branch, dirty/clean, ahead/behind, modified/untracked counts)
-- Saved browser tabs from last session
-- Tab history summary (session count, unique URLs across all sessions)
-- Full workspace.md notes
-- Staleness indicator
+---
+
+### `get_workspace`
+
+Deep-dive into a single workspace. Returns everything the server knows.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | Workspace name (e.g. `"my-project"` or `"parent/child"`) |
 
 ```
 get_workspace({ name: "ws/cli" })
 ```
 
-### get_workspace_tree
+**Returns:**
+- **meta** — status, tags, created/last opened dates
+- **git** — branch, dirty/clean, ahead/behind remote, modified/untracked/staged file counts
+- **tabs** — saved browser tabs from last session (count + URLs)
+- **tab_history** — session count, first/last session timestamps, unique URL count across all sessions
+- **has_beads** — whether the workspace has a beads task tracker
+- **days_since_opened** / **stale** — staleness indicator (stale = 30+ days)
+- **notes** — full `workspace.md` content
 
-Full parent-child hierarchy of all workspaces as a nested JSON tree.
+---
+
+### `get_workspace_tree`
+
+Full parent-child hierarchy as a nested JSON tree. No parameters.
 
 ```
 get_workspace_tree({})
 ```
 
-### find_stale_workspaces
+**Returns:** Nested tree with `{ name, children[], meta?, path? }` at each node.
 
-Find workspaces not opened in N days, sorted by most stale first.
+---
+
+### `find_stale_workspaces`
+
+Identify workspaces you may have forgotten about, sorted by most stale first.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `days` | `number` | `14` | Days without activity to consider stale |
 
 ```
-find_stale_workspaces({ days: 14 })
+find_stale_workspaces({ days: 7 })
 ```
 
-### search_workspaces
+**Returns:** Array of `{ name, status, last_opened, days_since, tags }`.
 
-Full-text search across workspace names, tags, notes, and saved tab URLs.
+---
+
+### `search_workspaces`
+
+Full-text search across workspace names, tags, `workspace.md` notes, and saved tab URLs.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `query` | `string` | Search query (case-insensitive substring match) |
 
 ```
 search_workspaces({ query: "authentication" })
 ```
 
-### summarize_all
+**Returns:** Array of `{ workspace, status, matches[] }` where each match includes the field name and matching value/context.
 
-High-level dashboard: total workspace count, breakdown by status, recently active projects, and stale projects (30+ days).
+---
+
+### `summarize_all`
+
+High-level dashboard across all workspaces. No parameters.
 
 ```
 summarize_all({})
 ```
 
+**Returns:**
+- **total_workspaces** — count
+- **by_status** — breakdown (`{ active: 3, paused: 1, ... }`)
+- **recently_active** — workspaces opened in the last 7 days
+- **stale_30_plus_days** — workspaces untouched for 30+ days
+
 ## How It Works
 
-The server reads the same `~/.config/ws/config.json` that `ws-cli` uses to find your workspaces root directory. It then:
+```
+┌──────────────┐     stdio      ┌──────────┐     reads      ┌──────────────────┐
+│  MCP Client  │ ◄────────────► │  ws-mcp  │ ──────────────► │  ~/Workspaces/   │
+│  (Claude,    │   JSON-RPC     │  server  │                 │  .workspace.yaml │
+│   Cursor,    │                │          │                 │  tabs.json       │
+│   etc.)      │                │          │                 │  tabs-history.jsonl│
+└──────────────┘                └──────────┘                 │  workspace.md    │
+                                     │                       │  .git/           │
+                                     ▼                       └──────────────────┘
+                              ~/.config/ws/
+                              config.json
+```
 
-1. Recursively walks the directory tree looking for `.workspace.yaml` marker files
-2. Parses workspace metadata (YAML), tab state (JSON/JSONL), and notes (Markdown)
-3. Runs `git status` on workspaces that are git repos
-4. Exposes everything through MCP tools that LLMs can call
+1. Reads `~/.config/ws/config.json` to find the workspaces root (defaults to `~/Workspaces`)
+2. Recursively walks the directory tree, following symlinks, looking for `.workspace.yaml` marker files
+3. Parses workspace metadata (YAML), saved tabs (`tabs.json`), tab history (`tabs-history.jsonl`), and notes (`workspace.md`)
+4. Runs `git status` on workspaces that are git repos (via [simple-git](https://github.com/steveukx/git-js))
+5. Exposes everything through MCP tools over stdio transport
 
-No database, no state of its own — it reads directly from the filesystem that `ws-cli` manages.
+The server is stateless — it reads directly from the filesystem that ws-cli manages. No database, no cache, no background processes.
+
+## Development
+
+```bash
+# Run with auto-reload on file changes
+npm run dev
+
+# Run directly
+npm start
+```
+
+## Dependencies
+
+| Package | Purpose |
+|---|---|
+| [@modelcontextprotocol/sdk](https://github.com/modelcontextprotocol/typescript-sdk) | MCP server framework |
+| [simple-git](https://github.com/steveukx/git-js) | Git status checks |
+| [js-yaml](https://github.com/nodeca/js-yaml) | Workspace metadata parsing |
+| [fast-glob](https://github.com/mrmlnc/fast-glob) | File pattern matching |
+| [zod](https://github.com/colinhacks/zod) | Tool parameter validation |
+
+## Related
+
+- **[ws-cli](https://github.com/camggould/ws-cli)** — the CLI tool that creates and manages the workspace tree this server reads
 
 ## License
 
